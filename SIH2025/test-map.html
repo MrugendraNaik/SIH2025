@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8"/>
+  <title>Smart Tourist Safety — Browser Tester</title>
+  <meta name="viewport" content="width=device-width, initial-scale=1"/>
+  <link href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" rel="stylesheet"/>
+  <style>
+    :root{--bg:#0b1220;--card:#121a2b;--text:#e7eefc;--muted:#a6b3cc;--accent:#4da3ff}
+    html,body{height:100%;margin:0;font-family:system-ui,Segoe UI,Roboto,Arial,sans-serif;background:var(--bg);color:var(--text)}
+    #app{display:grid;grid-template-columns:320px 1fr;grid-template-rows:auto 1fr;height:100%}
+    header{grid-column:1/3;padding:10px 16px;border-bottom:1px solid #1e2840;background:#0e1626}
+    header h1{font-size:18px;margin:0}
+    #sidebar{background:var(--card);border-right:1px solid #1e2840;overflow:auto}
+    .panel{padding:14px 14px 6px;border-bottom:1px solid #1e2840}
+    .panel h2{font-size:14px;margin:0 0 10px;color:var(--muted);text-transform:uppercase;letter-spacing:.5px}
+    .row{display:flex;gap:8px;flex-wrap:wrap;margin-bottom:10px}
+    input,button{background:#0f1726;border:1px solid #24314f;color:var(--text);padding:8px 10px;border-radius:10px}
+    button{cursor:pointer}
+    button.primary{background:var(--accent);border-color:transparent;color:#001022;font-weight:600}
+    small,.hint{color:var(--muted)}
+    #map{height:100%;width:100%}
+    .legend{position:absolute;right:10px;bottom:10px;background:#0f1726;border:1px solid #24314f;border-radius:10px;padding:8px 10px;color:var(--muted);z-index:9999}
+    .chip{display:inline-block;padding:2px 8px;border-radius:999px;margin-right:6px;font-size:12px}
+    .chip.red{background:#e53935;color:#fff}.chip.green{background:#43a047;color:#fff}.chip.amber{background:#fb8c00;color:#000}
+    .err{color:#ff6b6b}.ok{color:#66ffa6}
+  </style>
+</head>
+<body>
+<div id="app">
+  <header><h1>Smart Tourist Safety — Browser Tester</h1></header>
+
+  <div id="sidebar">
+    <div class="panel">
+      <h2>Backend</h2>
+      <div class="row"><input id="baseUrl" style="width:100%" value="http://localhost:8000"></div>
+      <div class="row"><button id="btnHealth">Check /health</button><span id="healthMsg" class="hint"></span></div>
+    </div>
+
+    <div class="panel">
+      <h2>Map Window</h2>
+      <div class="row"><input id="city" value="Mumbai" style="flex:1" placeholder="City for OSM queries"></div>
+      <div class="row">
+        <button id="btnRisk" class="primary">Load Risk Polygons</button>
+        <button id="btnGeofences">Load Geofences</button>
+      </div>
+      <div class="row">
+        <button id="btnOSMRestricted">OSM Restricted</button>
+        <button id="btnOSMSafe">OSM Safe</button>
+      </div>
+      <small class="hint">Risk/Geofences use current map bbox; OSM uses city.</small>
+    </div>
+
+    <div class="panel">
+      <h2>Simulate Tourist</h2>
+      <div class="row">
+        <input id="lat" placeholder="lat" value="18.941" style="width:48%">
+        <input id="lon" placeholder="lon" value="72.817" style="width:48%">
+      </div>
+      <div class="row">
+        <input id="speed" placeholder="speed (m/s)" value="1.2" style="width:48%">
+        <input id="trip" placeholder="trip_id" value="1" style="width:48%">
+      </div>
+      <div class="row">
+        <button id="btnPing">POST /locations</button>
+        <button id="btnPanic" class="primary">POST /alerts/panic</button>
+      </div>
+      <div class="row"><button id="btnAlerts">GET /alerts</button></div>
+      <div id="actionMsg" class="hint"></div>
+    </div>
+
+    <div class="panel">
+      <h2>Layers</h2>
+      <div class="row"><button id="clearLayers">Clear Layers</button></div>
+      <small class="hint">Toggle layers from the control on the map.</small>
+    </div>
+  </div>
+
+  <div id="map"></div>
+</div>
+
+<div class="legend">
+  <b>Legend</b><br>
+  <span class="chip red">UNSAFE / RESTRICTED</span>
+  <span class="chip amber">CAUTION</span>
+  <span class="chip green">SAFE</span>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const $ = (id)=>document.getElementById(id);
+const BASE = ()=> $('baseUrl').value.replace(/\/$/,'');
+const map = L.map('map').setView([19.07,72.88], 12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{attribution:'© OpenStreetMap'}).addTo(map);
+
+const layers = {
+  risk: L.layerGroup().addTo(map),
+  geofences: L.layerGroup().addTo(map),
+  osmRestricted: L.layerGroup().addTo(map),
+  osmSafe: L.layerGroup().addTo(map),
+  pings: L.layerGroup().addTo(map),
+  alerts: L.layerGroup().addTo(map),
+};
+L.control.layers(null, {
+  "Risk Polygons": layers.risk,
+  "Geofences": layers.geofences,
+  "OSM Restricted": layers.osmRestricted,
+  "OSM Safe": layers.osmSafe,
+  "Tourist Pings": layers.pings,
+  "Alerts": layers.alerts
+}).addTo(map);
+
+function colorByLevel(p){
+  const lvl = (p.level||p.source||'').toUpperCase();
+  if (lvl.includes('UNSAFE') || lvl.includes('RESTRICT')) return '#e53935';
+  if (lvl.includes('SAFE')) return '#43a047';
+  return '#fb8c00';
+}
+function stylePoly(f){
+  const p=f.properties||{};
+  return { color:'#1c2541', weight:1, fillColor: colorByLevel(p), fillOpacity:0.35 };
+}
+function fmtPopup(p){
+  const name = p.label || p.name || 'Area';
+  const reason = p.reason || p.level || p.source || '';
+  const score = p.risk_score!=null ? `Risk: ${p.risk_score}` : '';
+  return `<b>${name}</b><br>${reason}<br><small>${score}</small>`;
+}
+function bboxStr(){
+  const b = map.getBounds();
+  return `${b.getWest().toFixed(5)},${b.getSouth().toFixed(5)},${b.getEast().toFixed(5)},${b.getNorth().toFixed(5)}`;
+}
+async function fetchJSON(url, opts){
+  const r = await fetch(url, opts);
+  if(!r.ok) throw new Error(`HTTP ${r.status}: ${await r.text()}`);
+  return r.json();
+}
+function addGeoJSON(gj, group){
+  const layer = L.geoJSON(gj, {
+    style: stylePoly,
+    pointToLayer: (f,ll)=>L.circleMarker(ll,{radius:5,color:'#fff',fillColor:'#1976d2',fillOpacity:0.9,weight:1}),
+    onEachFeature: (f,l)=>{ l.bindPopup(fmtPopup(f.properties||{})); }
+  });
+  group.addLayer(layer);
+  return layer;
+}
+
+$('btnHealth').onclick = async ()=>{
+  $('healthMsg').textContent = '…checking';
+  try{
+    const j = await fetchJSON(`${BASE()}/health`);
+    $('healthMsg').innerHTML = `<span class="ok">OK</span> ${JSON.stringify(j)}`;
+  }catch(e){ $('healthMsg').innerHTML = `<span class="err">${e.message}</span>`; }
+};
+
+$('btnRisk').onclick = async ()=>{
+  try{
+    const gj = await fetchJSON(`${BASE()}/risk/areas?bbox=${bboxStr()}`);
+    addGeoJSON(gj, layers.risk);
+  }catch(e){ alert('Risk error: '+e.message); }
+};
+
+$('btnGeofences').onclick = async ()=>{
+  try{
+    const gj = await fetchJSON(`${BASE()}/geofences?bbox=${bboxStr()}`);
+    addGeoJSON(gj, layers.geofences);
+  }catch(e){ alert('Geofences error: '+e.message); }
+};
+
+$('btnOSMRestricted').onclick = async ()=>{
+  try{
+    const city = encodeURIComponent($('city').value);
+    const gj = await fetchJSON(`${BASE()}/zones/osm/restricted?city=${city}`);
+    addGeoJSON(gj, layers.osmRestricted);
+  }catch(e){ alert('OSM Restricted error: '+e.message); }
+};
+
+$('btnOSMSafe').onclick = async ()=>{
+  try{
+    const city = encodeURIComponent($('city').value);
+    const gj = await fetchJSON(`${BASE()}/zones/osm/safe?city=${city}`);
+    addGeoJSON(gj, layers.osmSafe);
+  }catch(e){ alert('OSM Safe error: '+e.message); }
+};
+
+$('btnPing').onclick = async ()=>{
+  const body = {
+    trip_id: Number($('trip').value||1),
+    lat: Number($('lat').value), lon: Number($('lon').value),
+    speed: Number($('speed').value||0)
+  };
+  try{
+    const j = await fetchJSON(`${BASE()}/locations`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    $('actionMsg').innerHTML = `<span class="ok">Ping saved:</span> ${JSON.stringify(j)}`;
+    L.circleMarker([body.lat, body.lon], {radius:6,color:'#fff',fillColor:'#00e676',fillOpacity:0.95,weight:1})
+      .bindPopup(`<b>Ping</b><br>lat:${body.lat}, lon:${body.lon}`).addTo(layers.pings);
+  }catch(e){ $('actionMsg').innerHTML = `<span class="err">${e.message}</span>`; }
+};
+
+$('btnPanic').onclick = async ()=>{
+  const body = { trip_id:Number($('trip').value||1), lat:Number($('lat').value), lon:Number($('lon').value) };
+  try{
+    const j = await fetchJSON(`${BASE()}/alerts/panic`, {
+      method:'POST', headers:{'Content-Type':'application/json'},
+      body: JSON.stringify(body)
+    });
+    $('actionMsg').innerHTML = `<span class="ok">PANIC alert:</span> ${JSON.stringify(j)}`;
+    L.circleMarker([body.lat, body.lon], {radius:7,color:'#fff',fillColor:'#ff1744',fillOpacity:0.95,weight:2})
+      .bindPopup(`<b>PANIC</b><br>lat:${body.lat}, lon:${body.lon}`).addTo(layers.alerts);
+  }catch(e){ $('actionMsg').innerHTML = `<span class="err">${e.message}</span>`; }
+};
+
+$('btnAlerts').onclick = async ()=>{
+  try{
+    const j = await fetchJSON(`${BASE()}/alerts`);
+    $('actionMsg').textContent = JSON.stringify(j);
+  }catch(e){ $('actionMsg').innerHTML = `<span class="err">${e.message}</span>`; }
+};
+
+$('clearLayers').onclick = ()=> Object.values(layers).forEach(g=>g.clearLayers());
+
+// default view
+map.setView([19.07,72.88], 12);
+</script>
+</body>
+</html>
