@@ -1,0 +1,314 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1"/>
+<title>Smart Tourist Safety — OSM + Online ML + Geofence Alert + Simulator</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css"/>
+<style>
+  html,body,#map{height:100%;margin:0}
+  .legend {background:#fff;padding:6px 8px;border-radius:6px;line-height:1.4;box-shadow:0 0 6px rgba(0,0,0,.2)}
+  .badge{display:inline-block;padding:2px 6px;border-radius:999px;font-size:12px;color:#fff}
+  .SAFE{background:#2e7d32}.CAUTION{background:#ff9800}.UNSAFE{background:#d32f2f}.RESTRICTED{background:#6a1b9a}
+  .panel{position:absolute;top:10px;left:10px;background:#fff;padding:10px 12px;border-radius:10px;z-index:500;box-shadow:0 0 12px rgba(0,0,0,.18);min-width:260px;max-width:280px}
+  .panel input{width:110px}
+  .panel label{user-select:none}
+  .toast {position:absolute;top:10px;right:10px;background:#17212b;color:#fff;padding:10px 12px;border-radius:10px;box-shadow:0 6px 20px rgba(0,0,0,.25);z-index:600;display:none}
+  .toast.show{display:block}
+  .row{margin:6px 0; display:flex; gap:8px; flex-wrap:wrap; align-items:center}
+  .btn{padding:6px 10px; border-radius:8px; border:1px solid #ccc; background:#f4f6f8; cursor:pointer}
+  .btn.primary{background:#3273ff; color:#fff; border:1px solid #1d54d6}
+  .btn.small{padding:4px 8px; font-size:12px}
+  .muted{color:#666; font-size:12px}
+  .group{border-top:1px solid #eee; margin-top:8px; padding-top:8px}
+</style>
+</head>
+<body>
+<div id="map"></div>
+
+<!-- Controls -->
+<div class="panel">
+  <div style="font-weight:700;margin-bottom:6px">Controls</div>
+  <div class="row">
+    Radius (m): <input id="rad" value="2500"/>
+    <button class="btn" id="btnReload">Reload here</button>
+  </div>
+  <div class="row">
+    <input type="checkbox" id="chkTrack" />
+    <label for="chkTrack">Live geofence alerts (device GPS)</label>
+  </div>
+  <div class="muted">Alerts trigger when inside <b>UNSAFE</b> or <b>RESTRICTED</b> polygons.</div>
+
+  <div class="group">
+    <div style="font-weight:700;margin-bottom:4px">Simulate Movement</div>
+    <div class="row">
+      Lat <input id="simLat" placeholder="lat"/>
+      Lon <input id="simLon" placeholder="lon"/>
+      <button class="btn" id="btnSet">Set</button>
+    </div>
+    <div class="row">
+      <button class="btn small" id="btnJumpUnsafe">Jump to UNSAFE</button>
+      <button class="btn small" id="btnJumpSafe">Jump to SAFE</button>
+    </div>
+    <div class="row">
+      <button class="btn small" id="btnN">↑ N</button>
+      <button class="btn small" id="btnS">↓ S</button>
+      <button class="btn small" id="btnW">← W</button>
+      <button class="btn small" id="btnE">→ E</button>
+    </div>
+    <div class="row">
+      <button class="btn" id="btnWalk">Walk a Path</button>
+      <span class="muted">Moves you across 5 points near center</span>
+    </div>
+  </div>
+</div>
+
+<!-- Toast -->
+<div id="toast" class="toast"></div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+/* ===== Map base ===== */
+const map = L.map('map').setView([18.941,72.817], 13);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png',{
+  attribution:'© OpenStreetMap contributors'
+}).addTo(map);
+
+/* ===== State ===== */
+let polyLayers = [];                    // vector layers for polygons
+let userMarker = null, accuracyCircle=null;
+let watchId = null;                     // geolocation watch
+const alertedIds = new Set();           // avoid repeat alerts
+let lastGeoJSON = null;                 // latest polygons for geofence check
+let simMode = true;                     // we simulate by default (device GPS off)
+let currentSim = { lat: 18.941, lon: 72.817, acc: 20 };
+
+/* ===== Utils ===== */
+function colorFor(level){
+  if(level==='RESTRICTED') return '#6a1b9a';
+  if(level==='UNSAFE') return '#d32f2f';
+  if(level==='CAUTION') return '#ff9800';
+  return '#2e7d32';
+}
+function styleFor(props){
+  const lvl = props.level_ml || props.level || 'SAFE';
+  return {color: colorFor(lvl), weight: 2, fillOpacity: 0.2};
+}
+function popupFor(p){
+  const lvl = p.level_ml || p.level || 'SAFE';
+  const score = (p.risk_score!=null)? Number(p.risk_score).toFixed(2) : '—';
+  const name = p.name || 'Zone';
+  return `<div><b>${name}</b></div>
+    <div><span class="badge ${lvl}">${lvl}</span> risk: ${score}</div>
+    <div><small>source: ${p.source||'—'}</small></div>`;
+}
+async function fetchJSON(url){ const r=await fetch(url); if(!r.ok) throw new Error(await r.text()); return r.json(); }
+function toast(msg, ms=2600){ const el=document.getElementById('toast'); el.textContent=msg; el.classList.add('show'); setTimeout(()=>el.classList.remove('show'), ms); }
+function clearPolys(){ polyLayers.forEach(l=>map.removeLayer(l)); polyLayers=[]; }
+
+function debounce(fn, ms){
+  let t=null; return (...args)=>{ clearTimeout(t); t=setTimeout(()=>fn(...args), ms); };
+}
+
+/* ===== Load polygons & score ===== */
+async function loadData(){
+  clearPolys();
+  const ctr = map.getCenter();
+  const rad = Number(document.getElementById('rad').value||2500);
+
+  try{
+    const fc = await fetchJSON(`/ml/score_osm?lat=${ctr.lat}&lon=${ctr.lng}&radius_m=${rad}`);
+    lastGeoJSON = fc; // keep for geofence check
+    const layer = L.geoJSON(fc, {
+      style: f=>styleFor(f.properties),
+      onEachFeature: (f,layer)=>{
+        layer.bindPopup(popupFor(f.properties));
+        // stable-ish id for de-dup
+        layer._alertId = JSON.stringify([f.properties?.name, f.properties?.level_ml, (f.geometry?.coordinates?.[0]?.[0]||[]).slice(0,2)]);
+      }
+    }).addTo(map);
+    polyLayers.push(layer);
+  }catch(e){
+    console.error('ml/score_osm failed:', e);
+    toast('Failed to load polygons');
+  }
+}
+const debouncedLoad = debounce(loadData, 400);
+
+/* ===== Geofence (point in polygon) ===== */
+function pointInPolygon(lon, lat, ring){
+  // Ray-casting in lon/lat order
+  let inside=false;
+  for(let i=0,j=ring.length-1;i<ring.length;j=i++){
+    const xi=ring[i][0], yi=ring[i][1];
+    const xj=ring[j][0], yj=ring[j][1];
+    const intersect = ((yi>lat)!==(yj>lat)) && (lon < (xj-xi)*(lat-yi)/(yj-yi)+xi);
+    if(intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function checkGeofence(lon, lat){
+  if(!lastGeoJSON || !lastGeoJSON.features) return;
+  for(const feat of lastGeoJSON.features){
+    const g = feat.geometry, p = feat.properties || {};
+    if(!g || g.type!=="Polygon" || !g.coordinates || !g.coordinates[0]) continue;
+    const ring = g.coordinates[0];
+    const lvl = p.level_ml || p.level || 'SAFE';
+    if(lvl!=="UNSAFE" && lvl!=="RESTRICTED") continue; // only alert on unsafe/restricted
+
+    if(pointInPolygon(lon, lat, ring)){
+      const id = JSON.stringify([ring[0], p.name, lvl]); // simple stable id
+      if(!alertedIds.has(id)){
+        alertedIds.add(id);
+        toast(`⚠ Geofence Alert: You are in ${lvl} area — ${p.name||'Zone'}`, 3800);
+        // TODO: optionally POST to backend
+      }
+    }
+  }
+}
+
+/* ===== Draw/Update user location marker ===== */
+function setUserLocation(lat, lon, acc){
+  const latlng = [lat, lon];
+  if(!userMarker){
+    userMarker = L.marker(latlng, {title:"You"}).addTo(map);
+  }else{
+    userMarker.setLatLng(latlng);
+  }
+  if(!accuracyCircle){
+    accuracyCircle = L.circle(latlng, {radius: acc||20, color:'#1976d2', weight:1, fillColor:'#1976d2', fillOpacity:.15}).addTo(map);
+  }else{
+    accuracyCircle.setLatLng(latlng); accuracyCircle.setRadius(acc||20);
+  }
+}
+
+/* ===== Device GPS tracking ===== */
+function startTracking(){
+  if(watchId) return; // already on
+  if(!navigator.geolocation){ toast('Geolocation not supported'); return; }
+  simMode = false;
+  watchId = navigator.geolocation.watchPosition(pos=>{
+    const lat = pos.coords.latitude, lon = pos.coords.longitude, acc = pos.coords.accuracy;
+    setUserLocation(lat, lon, acc);
+    checkGeofence(lon, lat);
+  }, err=>{
+    console.error('Geolocation error:', err);
+    toast('Geolocation error');
+  }, { enableHighAccuracy: true, maximumAge: 5000, timeout: 10000 });
+}
+
+function stopTracking(){
+  if(watchId){ navigator.geolocation.clearWatch(watchId); watchId=null; }
+  simMode = true;
+}
+
+/* ===== Simulation helpers ===== */
+function centroidOfRing(ring){
+  // naive centroid (average of vertices)
+  let sx=0, sy=0, n=0;
+  for(const [x,y] of ring){ sx+=x; sy+=y; n++; }
+  return [sx/n, sy/n];
+}
+
+function jumpToFirst(levels){
+  if(!lastGeoJSON || !lastGeoJSON.features) { toast('No polygons yet. Click "Reload here".'); return; }
+  for(const f of lastGeoJSON.features){
+    const props = f.properties || {};
+    const lvl = props.level_ml || props.level || 'SAFE';
+    if(!levels.includes(lvl)) continue;
+    const ring = f.geometry?.coordinates?.[0];
+    if(!ring || ring.length<3) continue;
+    const [lon, lat] = centroidOfRing(ring);
+    currentSim.lat = lat; currentSim.lon = lon;
+    setUserLocation(lat, lon, 15);
+    map.setView([lat,lon], Math.max(map.getZoom(), 15));
+    checkGeofence(lon, lat);
+    toast(`Jumped to ${lvl}: ${props.name||'Zone'}`);
+    return;
+  }
+  toast(`No polygon found with levels: ${levels.join(', ')}`);
+}
+
+function nudge(dxMeters, dyMeters){
+  // meters to degrees approx: ~111_000 m per degree lat; lon scale depends on latitude
+  const mPerDegLat = 111000;
+  const lat = currentSim.lat, lon = currentSim.lon;
+  const mPerDegLon = Math.cos(lat * Math.PI/180) * 111000;
+  const dLat = dyMeters / mPerDegLat;
+  const dLon = dxMeters / mPerDegLon;
+  currentSim.lat = lat + dLat;
+  currentSim.lon = lon + dLon;
+  setUserLocation(currentSim.lat, currentSim.lon, 15);
+  checkGeofence(currentSim.lon, currentSim.lat);
+}
+
+async function walkPath(){
+  // build a tiny loop path around current map center
+  const ctr = map.getCenter();
+  const base = [ctr.lat, ctr.lng];
+  const steps = [
+    [base[0] + 0.002, base[1]],
+    [base[0] + 0.002, base[1] + 0.002],
+    [base[0],         base[1] + 0.002],
+    [base[0] - 0.002, base[1] + 0.001],
+    [base[0],         base[1]]
+  ];
+  for(const [lat,lon] of steps){
+    currentSim.lat=lat; currentSim.lon=lon;
+    setUserLocation(lat, lon, 15);
+    checkGeofence(lon, lat);
+    await new Promise(r=>setTimeout(r, 900)); // 0.9s between steps
+  }
+  toast('Finished path');
+}
+
+/* ===== UI wiring ===== */
+document.getElementById('btnReload').onclick = loadData;
+document.getElementById('chkTrack').addEventListener('change', (e)=>{
+  if(e.target.checked){ startTracking(); toast('Live geofence ON (device GPS)'); }
+  else { stopTracking(); toast('Live geofence OFF (sim mode)'); }
+});
+
+// Simulate panel
+document.getElementById('btnSet').onclick = ()=>{
+  const lat = parseFloat(document.getElementById('simLat').value);
+  const lon = parseFloat(document.getElementById('simLon').value);
+  if(Number.isFinite(lat) && Number.isFinite(lon)){
+    currentSim.lat = lat; currentSim.lon = lon;
+    setUserLocation(lat, lon, 15);
+    map.setView([lat,lon], Math.max(map.getZoom(), 15));
+    checkGeofence(lon, lat);
+  } else {
+    toast('Enter valid lat/lon');
+  }
+};
+document.getElementById('btnJumpUnsafe').onclick = ()=> jumpToFirst(['UNSAFE','RESTRICTED']);
+document.getElementById('btnJumpSafe').onclick   = ()=> jumpToFirst(['SAFE']);
+document.getElementById('btnN').onclick = ()=> nudge(0, 25);    // 25m north
+document.getElementById('btnS').onclick = ()=> nudge(0,-25);    // 25m south
+document.getElementById('btnW').onclick = ()=> nudge(-25,0);    // 25m west
+document.getElementById('btnE').onclick = ()=> nudge(25,0);     // 25m east
+document.getElementById('btnWalk').onclick = walkPath;
+
+map.on('moveend', debounce(loadData, 400));
+
+/* ===== Legend ===== */
+const legend = L.control({position:'bottomright'});
+legend.onAdd = ()=>{
+  const div = L.DomUtil.create('div','legend');
+  div.innerHTML = `
+    <div><span class="badge RESTRICTED">RESTRICTED</span></div>
+    <div><span class="badge UNSAFE">UNSAFE</span></div>
+    <div><span class="badge CAUTION">CAUTION</span></div>
+    <div><span class="badge SAFE">SAFE</span></div>`;
+  return div;
+};
+legend.addTo(map);
+
+/* ===== Init ===== */
+loadData();
+setUserLocation(currentSim.lat, currentSim.lon, currentSim.acc); // show a starting dot
+</script>
+</body>
+</html>
